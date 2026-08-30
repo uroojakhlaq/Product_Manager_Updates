@@ -1,0 +1,49 @@
+name: Daily PM & Agentic Intelligence Digest
+
+on:
+  schedule:
+    # Runs daily at 02:00 UTC (07:30 AM IST / 07:00 PM PT)
+    - cron: '0 2 * * *'
+  workflow_dispatch: # Allows manual trigger from GitHub web UI anytime
+
+jobs:
+  run-digest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Run Daily Intelligence Agent
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-3.6-flash' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT || '587' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          NOTIFICATION_CHANNELS: ${{ secrets.NOTIFICATION_CHANNELS || 'telegram,email,file' }}
+          FETCH_HOURS_BACK: '36'
+        run: |
+          python main.py
+
+      - name: Upload Daily Digest Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: daily-digest-${{ github.run_id }}
+          path: digests/
+          retention-days: 14

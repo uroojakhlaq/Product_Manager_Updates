@@ -1,0 +1,21 @@
+# Sensitive Environment Variables (NEVER commit your keys to GitHub!)
+.env
+.env.local
+*.env
+
+# Local state & caches
+seen_articles.json
+digests/
+*.log
+
+# Python cache & virtual environment
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# IDE files
+.vscode/
+.idea/
