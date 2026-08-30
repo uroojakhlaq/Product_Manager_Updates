@@ -65,14 +65,21 @@ def format_articles_for_prompt(articles: List[Dict]) -> str:
     return "\n".join(formatted)
 
 
-def synthesize_with_gemini(articles: List[Dict], api_key: Optional[str] = None) -> str:
+def synthesize_with_gemini(articles: List[Dict], api_key: Optional[str] = None, model: Optional[str] = None) -> str:
     """
     Calls Google Gemini to generate the comprehensive 2-Tier PM digest.
+    Includes automatic fallback models if the configured model is deprecated.
     """
     key = api_key or config.GEMINI_API_KEY
     if not key or key == "your_gemini_api_key_here":
         logger.warning("No valid GEMINI_API_KEY found. Generating structured fallback.")
         return generate_offline_fallback(articles)
+
+    primary_model = model or config.GEMINI_MODEL
+    candidate_models = [primary_model]
+    for fallback in ["gemini-3.6-flash", "gemini-flash-latest", "gemini-2.5-flash"]:
+        if fallback not in candidate_models:
+            candidate_models.append(fallback)
 
     prompt_content = f"""Here are today's candidate articles ({len(articles)} total) from top PM publications, tech blogs, and practitioner forums:
 
@@ -81,42 +88,45 @@ def synthesize_with_gemini(articles: List[Dict], api_key: Optional[str] = None) 
 Analyze these articles and synthesize today's Comprehensive 2-Tier Daily Executive PM Briefing adhering strictly to the format and guidelines.
 """
 
-    try:
-        from google import genai
-        client = genai.Client(api_key=key)
-        response = client.models.generate_content(
-            model=config.GEMINI_MODEL,
-            contents=prompt_content,
-            config={
-                "system_instruction": SYSTEM_PROMPT,
-                "temperature": 0.3,
+    for target_model in candidate_models:
+        # Try google-genai SDK first
+        try:
+            from google import genai
+            client = genai.Client(api_key=key)
+            response = client.models.generate_content(
+                model=target_model,
+                contents=prompt_content,
+                config={
+                    "system_instruction": SYSTEM_PROMPT,
+                    "temperature": 0.3,
+                }
+            )
+            if response.text:
+                logger.info(f"Successfully generated digest using model '{target_model}'.")
+                return response.text
+        except Exception as sdk_err:
+            logger.warning(f"SDK call with model '{target_model}' failed ({sdk_err}), trying REST/fallback...")
+
+        # Direct REST API fallback
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={key}"
+            payload = {
+                "contents": [{"parts": [{"text": f"{SYSTEM_PROMPT}\n\n{prompt_content}"}]}],
+                "generationConfig": {"temperature": 0.3}
             }
-        )
-        if response.text:
-            return response.text
-
-    except Exception as sdk_err:
-        logger.warning(f"google-genai SDK call error ({sdk_err}), attempting direct REST fallback...")
-
-    # Direct REST API fallback
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.GEMINI_MODEL}:generateContent?key={key}"
-        payload = {
-            "contents": [{"parts": [{"text": f"{SYSTEM_PROMPT}\n\n{prompt_content}"}]}],
-            "generationConfig": {"temperature": 0.3}
-        }
-        res = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=90)
-        if res.status_code == 200:
-            data = res.json()
-            candidates = data.get("candidates", [])
-            if candidates and "content" in candidates[0]:
-                parts = candidates[0]["content"].get("parts", [])
-                if parts:
-                    return parts[0].get("text", "")
-        else:
-            logger.error(f"Gemini REST API error {res.status_code}: {res.text}")
-    except Exception as e:
-        logger.error(f"Direct REST call exception: {e}")
+            res = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=90)
+            if res.status_code == 200:
+                data = res.json()
+                candidates = data.get("candidates", [])
+                if candidates and "content" in candidates[0]:
+                    parts = candidates[0]["content"].get("parts", [])
+                    if parts:
+                        logger.info(f"Successfully generated digest via REST using model '{target_model}'.")
+                        return parts[0].get("text", "")
+            else:
+                logger.warning(f"REST call with model '{target_model}' returned HTTP {res.status_code}")
+        except Exception as e:
+            logger.warning(f"REST call exception for model '{target_model}': {e}")
 
     return generate_offline_fallback(articles)
 
