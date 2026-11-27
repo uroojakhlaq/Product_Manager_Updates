@@ -7,7 +7,8 @@ Tier 2: Rapid PM Signals & Quick Takes (12-18 One-Liner Takeaways across all rem
 
 import json
 import logging
-from typing import List, Dict, Optional
+import re
+from typing import List, Dict, Optional, Tuple
 import requests
 from config import config
 
@@ -65,21 +66,206 @@ def format_articles_for_prompt(articles: List[Dict]) -> str:
     return "\n".join(formatted)
 
 
+_EXCLUDED_MODEL_KEYWORDS = (
+    "embedding",
+    "aqa",
+    "imagen",
+    "veo",
+    "lyria",
+    "tts",
+    "native-audio",
+    "live",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "customtools",
+)
+
+_STATIC_FREE_FALLBACKS = [
+    "gemini-flash-latest",
+    "gemini-pro-latest",
+    "gemini-2.5-flash",
+    "gemini-flash-lite-latest",
+]
+
+
+def _normalize_model_name(name: str) -> str:
+    """Strips the 'models/' resource prefix if present."""
+    return name.removeprefix("models/").strip()
+
+
+def _parse_version_tuple(model_name: str) -> Tuple[int, ...]:
+    """Extracts normalized numeric version components from a model name."""
+    match = re.search(r"(?:gemini|gemma)-(\d+(?:\.\d+)*)", model_name)
+    if not match:
+        return ()
+    parts = [int(part) for part in match.group(1).split(".")]
+    if len(parts) == 1:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _model_tier_score(lower_name: str) -> int:
+    """Ranks model capability tier within the same generation."""
+    if "ultra" in lower_name:
+        return 5
+    if "pro" in lower_name:
+        return 4
+    if "lite" in lower_name or "nano" in lower_name:
+        return 1
+    if "flash" in lower_name:
+        return 2
+    # General / flagship variants without flash/lite/pro/ultra (e.g. gemini-4, hydrogen, etc.)
+    return 3
+
+
+def _fetch_available_models(api_key: str) -> List[Dict]:
+    """Queries the Gemini API (SDK first, then REST) for available models."""
+    try:
+        from google import genai
+        client = genai.Client(api_key=api_key)
+        models = []
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            methods = getattr(m, "supported_actions", None) or []
+            if name:
+                models.append({"name": name, "methods": list(methods)})
+        if models:
+            return models
+    except Exception as sdk_err:
+        logger.warning(f"SDK model discovery failed ({sdk_err}), trying REST...")
+
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}&pageSize=100"
+        res = requests.get(url, timeout=30)
+        if res.status_code == 200:
+            data = res.json()
+            return [
+                {
+                    "name": m.get("name", ""),
+                    "methods": m.get("supportedGenerationMethods", []),
+                }
+                for m in data.get("models", [])
+                if m.get("name")
+            ]
+        logger.warning(f"REST model discovery returned HTTP {res.status_code}")
+    except Exception as rest_err:
+        logger.warning(f"REST model discovery failed: {rest_err}")
+
+    return []
+
+
+def _rank_available_models(models: List[Dict]) -> List[str]:
+    """Filters and ranks available text-generation Gemini/Gemma models, newest & best first."""
+    candidates = []
+    for entry in models:
+        name = _normalize_model_name(entry.get("name", ""))
+        lower = name.lower()
+        methods = {str(m).lower() for m in entry.get("methods", [])}
+
+        if lower.startswith("gemini-"):
+            family_score = 2
+        elif lower.startswith("gemma-"):
+            family_score = 1
+        else:
+            continue
+
+        if "generatecontent" not in methods:
+            continue
+        if any(kw in lower for kw in _EXCLUDED_MODEL_KEYWORDS):
+            continue
+
+        is_latest_alias = lower.endswith("-latest")
+        is_stable = not any(tag in lower for tag in ("preview", "exp", "experimental"))
+        version = _parse_version_tuple(lower)
+        effective_version = version if version else ((3, 0) if is_latest_alias else (0, 0))
+        tier_score = _model_tier_score(lower)
+
+        # Prefer Gemini over Gemma, highest version, strongest tier (pro/flagship/flash), then stable releases.
+        sort_key = (
+            family_score,
+            effective_version,
+            tier_score,
+            1 if is_stable else 0,
+            1 if is_latest_alias else 0,
+            lower,
+        )
+        candidates.append((sort_key, name))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    seen = set()
+    ranked = []
+    for _, name in candidates:
+        if name not in seen:
+            seen.add(name)
+            ranked.append(name)
+    return ranked
+
+
+def discover_latest_free_models(api_key: str) -> List[str]:
+    """Discovers available Gemini/Gemma models dynamically, with static fallbacks."""
+    discovered = _rank_available_models(_fetch_available_models(api_key))
+    for fallback in _STATIC_FREE_FALLBACKS:
+        if fallback not in discovered:
+            discovered.append(fallback)
+    return discovered
+
+
+def _generate_with_model(target_model: str, key: str, prompt_content: str) -> Optional[str]:
+    """Attempts generation with a single model via SDK, then REST."""
+    try:
+        from google import genai
+        client = genai.Client(api_key=key)
+        response = client.models.generate_content(
+            model=target_model,
+            contents=prompt_content,
+            config={
+                "system_instruction": SYSTEM_PROMPT,
+                "temperature": 0.3,
+            }
+        )
+        if response.text:
+            logger.info(f"Successfully generated digest using model '{target_model}'.")
+            return response.text
+    except Exception as sdk_err:
+        logger.warning(f"SDK call with model '{target_model}' failed ({sdk_err}), trying REST/fallback...")
+
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={key}"
+        payload = {
+            "contents": [{"parts": [{"text": f"{SYSTEM_PROMPT}\n\n{prompt_content}"}]}],
+            "generationConfig": {"temperature": 0.3}
+        }
+        res = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=90)
+        if res.status_code == 200:
+            data = res.json()
+            candidates = data.get("candidates", [])
+            if candidates and "content" in candidates[0]:
+                parts = candidates[0]["content"].get("parts", [])
+                if parts and parts[0].get("text"):
+                    logger.info(f"Successfully generated digest via REST using model '{target_model}'.")
+                    return parts[0]["text"]
+        else:
+            logger.warning(f"REST call with model '{target_model}' returned HTTP {res.status_code}")
+    except Exception as e:
+        logger.warning(f"REST call exception for model '{target_model}': {e}")
+
+    return None
+
+
 def synthesize_with_gemini(articles: List[Dict], api_key: Optional[str] = None, model: Optional[str] = None) -> str:
     """
     Calls Google Gemini to generate the comprehensive 2-Tier PM digest.
-    Includes automatic fallback models if the configured model is deprecated.
+    Automatically discovers and falls back to the latest available free Gemini model
+    if the configured model is unavailable or deprecated.
     """
     key = api_key or config.GEMINI_API_KEY
     if not key or key == "your_gemini_api_key_here":
         logger.warning("No valid GEMINI_API_KEY found. Generating structured fallback.")
         return generate_offline_fallback(articles)
 
-    primary_model = model or config.GEMINI_MODEL
-    candidate_models = [primary_model]
-    for fallback in ["gemini-3.6-flash", "gemini-flash-latest", "gemini-2.5-flash"]:
-        if fallback not in candidate_models:
-            candidate_models.append(fallback)
+    primary_model = _normalize_model_name(model or config.GEMINI_MODEL)
 
     prompt_content = f"""Here are today's candidate articles ({len(articles)} total) from top PM publications, tech blogs, and practitioner forums:
 
@@ -88,45 +274,18 @@ def synthesize_with_gemini(articles: List[Dict], api_key: Optional[str] = None, 
 Analyze these articles and synthesize today's Comprehensive 2-Tier Daily Executive PM Briefing adhering strictly to the format and guidelines.
 """
 
-    for target_model in candidate_models:
-        # Try google-genai SDK first
-        try:
-            from google import genai
-            client = genai.Client(api_key=key)
-            response = client.models.generate_content(
-                model=target_model,
-                contents=prompt_content,
-                config={
-                    "system_instruction": SYSTEM_PROMPT,
-                    "temperature": 0.3,
-                }
-            )
-            if response.text:
-                logger.info(f"Successfully generated digest using model '{target_model}'.")
-                return response.text
-        except Exception as sdk_err:
-            logger.warning(f"SDK call with model '{target_model}' failed ({sdk_err}), trying REST/fallback...")
+    if primary_model:
+        result = _generate_with_model(primary_model, key, prompt_content)
+        if result:
+            return result
+        logger.warning(f"Configured model '{primary_model}' unavailable. Discovering latest free Gemini models...")
 
-        # Direct REST API fallback
-        try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={key}"
-            payload = {
-                "contents": [{"parts": [{"text": f"{SYSTEM_PROMPT}\n\n{prompt_content}"}]}],
-                "generationConfig": {"temperature": 0.3}
-            }
-            res = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=90)
-            if res.status_code == 200:
-                data = res.json()
-                candidates = data.get("candidates", [])
-                if candidates and "content" in candidates[0]:
-                    parts = candidates[0]["content"].get("parts", [])
-                    if parts:
-                        logger.info(f"Successfully generated digest via REST using model '{target_model}'.")
-                        return parts[0].get("text", "")
-            else:
-                logger.warning(f"REST call with model '{target_model}' returned HTTP {res.status_code}")
-        except Exception as e:
-            logger.warning(f"REST call exception for model '{target_model}': {e}")
+    for target_model in discover_latest_free_models(key):
+        if target_model == primary_model:
+            continue
+        result = _generate_with_model(target_model, key, prompt_content)
+        if result:
+            return result
 
     return generate_offline_fallback(articles)
 
